@@ -47,7 +47,11 @@ REQ_MIN_PY3VER=6
 EASYBUILD_MAIN='easybuild.main'
 
 # easybuild module to import to check whether EasyBuild framework is available;
-# don't use easybuild.main here, since that's a very expensive module to import (it makes the 'eb' command slow)
+# don't use easybuild.main here, since that's a very expensive module to import (it makes the 'eb' command slow).
+# The probe below also imports the stdlib modules easybuild.main needs at startup (subprocess, traceback).
+# "import easybuild.framework" still succeeds when $PYTHONPATH or $PYTHONHOME exposes another
+# interpreter's standard library, and easybuild.main then crashes (for example ModuleNotFoundError
+# for _colorize, from a Python 3.14 traceback.py loaded by Python < 3.13).
 EASYBUILD_IMPORT_TEST='easybuild.framework'
 
 function verbose() {
@@ -55,6 +59,10 @@ function verbose() {
 }
 
 PYTHON=
+# Set when a candidate can see EasyBuild but cannot import the stdlib modules eb needs.
+# Surfaced if no later candidate works, so the failure is not hidden behind the generic error.
+python_probe_error=
+
 # When selecting the PYTHON command to use, we need to first take environment variable settings into account
 # - EB_PYTHON is a variable set by the user that takes precedence over everything else
 # - EB_INSTALLPYTHON is set when EasyBuild is installed as a module (by EasyBuild). It is set to the PYTHON
@@ -82,12 +90,37 @@ for python_cmd in "${EB_PYTHON}" "${EB_INSTALLPYTHON}" 'python3' 'python'; do
         fi
 
         if [ -n "${PYTHON}" ]; then
-            # check whether EasyBuild framework is available for selected python command
-            if "${PYTHON}" -c "import ${EASYBUILD_IMPORT_TEST}" 2> /dev/null; then
+            # check whether EasyBuild is available for this Python, and whether that Python can
+            # import the stdlib modules easybuild.main imports immediately. Any failure of those
+            # stdlib imports means this candidate cannot run eb: try the next one.
+            # Exit 2 is reserved for "EasyBuild is not installed for this Python" (quiet skip).
+            probe_code="import sys
+try:
+    import ${EASYBUILD_IMPORT_TEST}
+except ModuleNotFoundError as _err:
+    _missing = getattr(_err, 'name', '') or ''
+    if _missing == 'easybuild' or _missing.startswith('easybuild.'):
+        sys.exit(2)
+    raise
+import subprocess
+import traceback"
+            probe_out=$("${PYTHON}" -c "${probe_code}" 2>&1)
+            probe_ec=$?
+            if [ "${probe_ec}" -eq 0 ]; then
                 verbose "'${python_cmd}' is able to import '${EASYBUILD_IMPORT_TEST}', so retaining it"
             else
-                # if EasyBuild framework is not available, don't use this python command, keep searching...
-                verbose "'${python_cmd}' is NOT able to import '${EASYBUILD_IMPORT_TEST}' so NOT retaining it"
+                if [ "${probe_ec}" -eq 2 ]; then
+                    # EasyBuild framework is not available; don't use this python command, keep searching...
+                    verbose "'${python_cmd}' is NOT able to import '${EASYBUILD_IMPORT_TEST}' so NOT retaining it"
+                else
+                    verbose "'${python_cmd}' cannot import the standard library (\$PYTHONPATH/\$PYTHONHOME?), so NOT retaining it"
+                    python_probe_error="${probe_out}"
+                fi
+                if [ -n "${EB_VERBOSE}" ] && [ -n "${probe_out}" ]; then
+                    printf '%s\n' "${probe_out}" | while IFS= read -r probe_line; do
+                        verbose "${probe_line}"
+                    done
+                fi
                 unset PYTHON
             fi
         fi
@@ -104,6 +137,11 @@ done
 if [ -z "${PYTHON}" ]; then
     echo -n "ERROR: No compatible 'python' command found via \$PATH " >&2
     echo "(EasyBuild requires Python 3.${REQ_MIN_PY3VER}+)" >&2
+    if [ -n "${python_probe_error}" ]; then
+        echo "ERROR: A candidate Python could not import its standard library." >&2
+        echo "Check that \$PYTHONPATH and \$PYTHONHOME do not point at another Python's standard library." >&2
+        printf '%s\n' "${python_probe_error}" >&2
+    fi
     exit 1
 else
     verbose "Selected Python command: ${python_cmd} ($(command -v "${python_cmd}"))"

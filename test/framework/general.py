@@ -26,16 +26,22 @@
 Unit tests for general aspects of the EasyBuild framework
 
 @author: Kenneth hoste (Ghent University)
+@author: Rohit Goswami
 """
 import os
+import shlex
+import shutil
 import sys
+from test.framework import REPO_ROOT
 from test.framework.utilities import EnhancedTestCase, TestLoaderFiltered
 from unittest import TextTestRunner
 
+import easybuild
 import easybuild.framework
 import easybuild.tools.repository.filerepo
 from easybuild.tools.build_log import EasyBuildError
 from easybuild.tools.filetools import change_dir, mkdir, read_file, write_file
+from easybuild.tools.run import run_shell_cmd
 from easybuild.tools.utilities import import_available_modules, only_if_module_is_available
 
 
@@ -192,6 +198,95 @@ class GeneralTest(EnhancedTestCase):
         res_str = dump_toml(res)
         res_parsed = tomllib.loads(res_str)
         self.assertEqual(res_parsed, res)
+
+    def _eb_wrapper_script(self):
+        """Location of the eb wrapper this test should exercise."""
+        eb_script = os.path.join(str(REPO_ROOT), 'eb')
+        if not os.path.isfile(eb_script):
+            # Installed test run: the wrapper is the 'eb' script on $PATH, not next to site-packages.
+            eb_script = shutil.which('eb')
+        if not eb_script:
+            self.skipTest("eb wrapper script not found")
+        return eb_script
+
+    def _eb_wrapper_env(self, pythonpath):
+        """Minimal environment for running the eb wrapper outside the test process."""
+        return {
+            'HOME': os.environ.get('HOME', '/tmp'),
+            'LANG': os.environ.get('LANG', 'C.UTF-8'),
+            'PATH': '/usr/bin:/bin',
+            'PYTHONPATH': pythonpath,
+            'EB_INSTALLPYTHON': sys.executable,
+        }
+
+    def _easybuild_parent_dir(self):
+        """Directory that must be on PYTHONPATH for 'import easybuild' to work."""
+        return os.path.dirname(os.path.dirname(os.path.abspath(easybuild.__file__)))
+
+    def test_eb_wrapper_skips_shadowed_stdlib(self):
+        """A foreign traceback.py must not pin eb to a Python that cannot import it.
+
+        easybuild.framework imports without touching traceback, so the old probe kept
+        $EB_INSTALLPYTHON and 'eb --version' then died in easybuild.main. Python 3.14's
+        traceback.py fails on Python < 3.13 with 'No module named _colorize'.
+        """
+        foreign = os.path.join(self.test_prefix, 'foreign-stdlib')
+        mkdir(foreign)
+        # Same failure Python 3.14's traceback.py hits on Python < 3.13 (no _colorize module).
+        write_file(os.path.join(foreign, 'traceback.py'),
+                   'raise ModuleNotFoundError("No module named \'_colorize\'")\n')
+
+        easybuild_parent = self._easybuild_parent_dir()
+        shadowed = os.pathsep.join([foreign, easybuild_parent])
+        eb_script = self._eb_wrapper_script()
+
+        # No later candidate can import traceback either: report the real error.
+        env = self._eb_wrapper_env(shadowed)
+        res = run_shell_cmd("%s --version" % shlex.quote(eb_script), fail_on_error=False, env=env,
+                            work_dir=self.test_prefix)
+        self.assertNotEqual(res.exit_code, 0)
+        self.assertIn("No compatible 'python' command found", res.output)
+        self.assertIn("No module named '_colorize'", res.output)
+        self.assertIn('PYTHONPATH', res.output)
+        self.assertIn('do not point at another Python', res.output)
+
+        # A later 'python3' that does not see the foreign stdlib is used instead.
+        wrapper_dir = os.path.join(self.test_prefix, 'bin')
+        mkdir(wrapper_dir)
+        wrapper = os.path.join(wrapper_dir, 'python3')
+        write_file(wrapper, '\n'.join([
+            '#!/bin/bash',
+            'export PYTHONPATH=%s' % shlex.quote(easybuild_parent),
+            'exec %s "$@"' % shlex.quote(sys.executable),
+            '',
+        ]))
+        os.chmod(wrapper, 0o755)
+        env['PATH'] = os.pathsep.join([wrapper_dir, '/usr/bin', '/bin'])
+        env['EB_VERBOSE'] = '1'
+        res = run_shell_cmd("%s --version" % shlex.quote(eb_script), fail_on_error=False, env=env,
+                            work_dir=self.test_prefix)
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn('This is EasyBuild', res.output)
+        self.assertIn('cannot import the standard library', res.output)
+        self.assertIn('No module named \'_colorize\'', res.output)
+        self.assertIn('Selected Python command: python3 ', res.output)
+        self.assertNotIn("Selected Python command: %s" % sys.executable, res.output)
+
+    def test_eb_wrapper_missing_easybuild_stays_quiet(self):
+        """Not having EasyBuild installed is still the short 'no compatible python' error."""
+        eb_script = self._eb_wrapper_script()
+        # Shadow the installed package too: a non-package easybuild.py makes the probe take the
+        # "not installed" path (exit 2) instead of running a Python that has EasyBuild on sys.path.
+        shadowed = os.path.join(self.test_prefix, 'not-a-package')
+        mkdir(shadowed)
+        write_file(os.path.join(shadowed, 'easybuild.py'), '"""Not the EasyBuild package."""\n')
+        env = self._eb_wrapper_env(shadowed)
+        res = run_shell_cmd("%s --version" % shlex.quote(eb_script), fail_on_error=False, env=env,
+                            work_dir=self.test_prefix)
+        self.assertNotEqual(res.exit_code, 0)
+        self.assertIn("No compatible 'python' command found", res.output)
+        self.assertNotIn('standard library', res.output)
+        self.assertNotIn('Traceback (most recent call last)', res.output)
 
 
 def suite(loader=None):
